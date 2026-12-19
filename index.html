@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit Testi</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,sans-serif;background:#111827;color:#f3f4f6;padding:12px}
+  h1{font-size:18px;margin:0 0 10px}
+  .card{background:#1f2937;border-radius:12px;padding:12px;margin-bottom:12px}
+  label{display:block;font-size:13px;margin:8px 0 4px;color:#d1d5db}
+  input[type=range]{width:100%}
+  button,.btn{background:#6366f1;color:#fff;border:0;border-radius:8px;padding:10px 14px;font-size:14px;margin:4px 4px 0 0;cursor:pointer;display:inline-block}
+  button.sec,.btn.sec{background:#374151}
+  button.red{background:#dc2626}
+  button.grn{background:#16a34a}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  #wrap{background:#000;border-radius:8px;overflow:hidden;line-height:0}
+  canvas{width:100%;height:auto;touch-action:none;display:block}
+  .hint{font-size:12px;color:#9ca3af;margin-top:6px}
+  input[type=file]{display:none}
+</style>
+</head>
+<body>
+<h1>Edit Testi</h1>
+
+<div class="card">
+  <label class="btn" for="fImg">📷 Pilih Screenshot</label>
+  <input type="file" id="fImg" accept="image/*">
+  <label class="btn sec" for="fWm">🖼️ Ganti Watermark</label>
+  <input type="file" id="fWm" accept="image/png">
+  <div class="hint" id="wmStatus">Watermark: memuat...</div>
+</div>
+
+<div class="card">
+  <div id="wrap"><canvas id="cv" width="600" height="300"></canvas></div>
+  <div class="hint">Geser jari/mouse di atas gambar untuk menandai area yang mau diblur (nomor, nama, foto profil). Bisa berkali-kali.</div>
+  <div class="row">
+    <button class="sec" id="btnUndo">↩️ Undo Blur</button>
+    <button class="sec" id="btnClear">🗑️ Hapus Semua Blur</button>
+  </div>
+</div>
+
+<div class="card">
+  <label><input type="checkbox" id="chkHead" checked> Blur otomatis bagian atas (header chat WhatsApp)</label>
+  <label>Tinggi header: <span id="vHead">12</span>%</label>
+  <input type="range" id="rHead" min="3" max="30" value="12">
+
+  <label>Ukuran watermark: <span id="vSize">50</span>% lebar gambar</label>
+  <input type="range" id="rSize" min="10" max="100" value="50">
+
+  <label>Transparansi watermark: <span id="vOp">100</span>%</label>
+  <input type="range" id="rOp" min="10" max="100" value="100">
+
+  <label>Kekuatan blur: <span id="vBlur">3</span></label>
+  <input type="range" id="rBlur" min="1" max="5" value="3">
+</div>
+
+<div class="card">
+  <button class="grn" id="btnSave">💾 Simpan / Download</button>
+  <div class="hint">Di iPhone: kalau malah terbuka di tab baru, tahan gambar lalu pilih "Simpan ke Foto".</div>
+</div>
+
+<script>
+const WM_DRIVE_ID = "1fbwBxWwP1s33C0qW-2o4f1y1_SXPRh90";
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let img = null, wm = null;
+let rects = [];      // area blur manual (koordinat piksel gambar asli)
+let drag = null;     // area yang sedang digeser
+
+const $ = id => document.getElementById(id);
+const els = {head:$('chkHead'), rHead:$('rHead'), rSize:$('rSize'), rOp:$('rOp'), rBlur:$('rBlur')};
+
+// ---------- Watermark ----------
+function setWm(src, label, save){
+  const im = new Image();
+  im.crossOrigin = "anonymous";
+  im.onload = () => {
+    wm = im;
+    $('wmStatus').textContent = "Watermark: siap (" + label + ")";
+    if(save){ try{ localStorage.setItem('wmData', src); }catch(e){} }
+    render();
+  };
+  im.onerror = () => {
+    wm = null;
+    $('wmStatus').textContent = "Watermark gagal dimuat otomatis. Tekan \"Ganti Watermark\" lalu pilih file PNG-nya (cukup sekali, nanti tersimpan).";
+    render();
+  };
+  im.src = src;
+}
+function initWm(){
+  let saved = null;
+  try{ saved = localStorage.getItem('wmData'); }catch(e){}
+  if(saved){ setWm(saved, "tersimpan"); return; }
+  setWm("https://lh3.googleusercontent.com/d/" + WM_DRIVE_ID, "dari Drive", false);
+}
+$('fWm').addEventListener('change', e => {
+  const f = e.target.files[0]; if(!f) return;
+  const r = new FileReader();
+  r.onload = () => setWm(r.result, "upload manual", true);
+  r.readAsDataURL(f);
+});
+
+// ---------- Gambar ----------
+$('fImg').addEventListener('change', e => {
+  const f = e.target.files[0]; if(!f) return;
+  const url = URL.createObjectURL(f);
+  const im = new Image();
+  im.onload = () => {
+    img = im; rects = [];
+    cv.width = im.naturalWidth; cv.height = im.naturalHeight;
+    render();
+  };
+  im.src = url;
+});
+
+// ---------- Blur (pixelate kuat + haluskan) ----------
+function blurArea(x, y, w, h){
+  x = Math.max(0, Math.floor(x)); y = Math.max(0, Math.floor(y));
+  w = Math.min(cv.width - x, Math.ceil(w)); h = Math.min(cv.height - y, Math.ceil(h));
+  if(w < 2 || h < 2) return;
+  const lvl = +els.rBlur.value;                       // 1-5
+  const block = Math.max(8, Math.round(Math.min(w, h) / (7 - lvl)));
+  const sw = Math.max(1, Math.round(w / block)), sh = Math.max(1, Math.round(h / block));
+
+  const t = document.createElement('canvas'); t.width = sw; t.height = sh;
+  const tc = t.getContext('2d');
+  tc.imageSmoothingEnabled = true;
+  tc.drawImage(cv, x, y, w, h, 0, 0, sw, sh);         // kecilkan (rata-rata warna)
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;                   // besarkan halus = blur
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(t, 0, 0, sw, sh, x, y, w, h);
+  ctx.restore();
+}
+
+// ---------- Render ----------
+function render(forExport){
+  if(!img){
+    ctx.fillStyle = '#374151'; ctx.fillRect(0,0,cv.width,cv.height);
+    ctx.fillStyle = '#9ca3af'; ctx.font = '20px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('Pilih screenshot dulu', cv.width/2, cv.height/2);
+    return;
+  }
+  ctx.drawImage(img, 0, 0);
+
+  if(els.head.checked){
+    blurArea(0, 0, cv.width, cv.height * (+els.rHead.value) / 100);
+  }
+  rects.forEach(r => blurArea(r.x, r.y, r.w, r.h));
+
+  // watermark 1 buah, tepat di tengah
+  if(wm){
+    const w = cv.width * (+els.rSize.value) / 100;
+    const h = w * (wm.naturalHeight / wm.naturalWidth);
+    ctx.save();
+    ctx.globalAlpha = (+els.rOp.value) / 100;
+    ctx.drawImage(wm, (cv.width - w)/2, (cv.height - h)/2, w, h);
+    ctx.restore();
+  }
+
+  // garis bantu saat menandai (tidak ikut tersimpan)
+  if(!forExport && drag){
+    ctx.save();
+    ctx.strokeStyle = '#facc15'; ctx.lineWidth = Math.max(2, cv.width/300);
+    ctx.setLineDash([10,6]);
+    ctx.strokeRect(drag.x, drag.y, drag.w, drag.h);
+    ctx.restore();
+  }
+}
+
+// ---------- Geser untuk pilih area blur ----------
+function pos(e){
+  const b = cv.getBoundingClientRect();
+  return { x: (e.clientX - b.left) * cv.width / b.width,
+           y: (e.clientY - b.top) * cv.height / b.height };
+}
+let start = null;
+cv.addEventListener('pointerdown', e => {
+  if(!img) return;
+  cv.setPointerCapture(e.pointerId);
+  start = pos(e); drag = {x:start.x, y:start.y, w:0, h:0};
+});
+cv.addEventListener('pointermove', e => {
+  if(!start) return;
+  const p = pos(e);
+  drag = { x: Math.min(start.x, p.x), y: Math.min(start.y, p.y),
+           w: Math.abs(p.x - start.x), h: Math.abs(p.y - start.y) };
+  render();
+});
+function endDrag(){
+  if(!start) return;
+  if(drag && drag.w > 5 && drag.h > 5) rects.push(drag);
+  start = null; drag = null; render();
+}
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+
+$('btnUndo').onclick = () => { rects.pop(); render(); };
+$('btnClear').onclick = () => { rects = []; render(); };
+
+// ---------- Slider ----------
+[['rHead','vHead'],['rSize','vSize'],['rOp','vOp'],['rBlur','vBlur']].forEach(([a,b])=>{
+  els[a].addEventListener('input', () => { $(b).textContent = els[a].value; render(); });
+});
+els.head.addEventListener('change', () => render());
+
+// ---------- Simpan ----------
+$('btnSave').onclick = () => {
+  if(!img){ alert('Pilih screenshot dulu.'); return; }
+  render(true);
+  cv.toBlob(async blob => {
+    if(!blob){ alert('Gagal membuat gambar.'); return; }
+    const file = new File([blob], 'testi-' + Date.now() + '.png', {type:'image/png'});
+    if(navigator.canShare && navigator.canShare({files:[file]})){
+      try{ await navigator.share({files:[file]}); render(); return; }catch(e){}
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = file.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    render();
+  }, 'image/png');
+};
+
+render();
+initWm();
+</script>
+</body>
+</html>
